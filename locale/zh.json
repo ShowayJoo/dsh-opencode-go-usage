@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenCode Go 用量",
+    "description": "会话头部胶囊 + 浮窗：OpenCode Go 的 5 小时 / 周限 / 月额度，加上会话日志里的 token 用量、调用明细与费用估算。API key 只留在 Host 侧。",
+    "detail": "docs/DETAIL.md"
+  }
+}

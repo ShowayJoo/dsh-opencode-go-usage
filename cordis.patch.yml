@@ -1,0 +1,9 @@
+# Bundle patch for the OpenCode Go usage monitor.
+# The row id is what a user patch overrides; changing `config` restarts the Host half.
+- insert:
+    - id: opencode-usage
+      name: '@local/opencode-go-usage'
+      config:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        monthlyAllowanceUsd: 60
+        refreshSeconds: 60

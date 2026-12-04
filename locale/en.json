@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenCode Go usage",
+    "description": "Session-header capsule and a floating window: OpenCode Go's 5-hour, weekly, and monthly allowance, plus token usage, calls, and cost estimates from the Harness session logs. The API key stays on the Host.",
+    "detail": "docs/DETAIL.md"
+  }
+}
