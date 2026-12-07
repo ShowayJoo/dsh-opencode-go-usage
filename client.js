@@ -607,6 +607,17 @@ window.__ModuleLoader__.load({
       return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     }
 
+    /** Axis label for a bucket: a clock for hourly buckets, a date for daily ones. */
+    function bucketLabel(value, bucketMs) {
+      if (!value) return '—'
+      const date = new Date(value)
+      if (Number.isNaN(date.getTime())) return '—'
+      if (bucketMs === 86400000) {
+        return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      }
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    }
+
     function untilReset(iso, now) {
       if (typeof iso !== 'string') return null
       const at = Date.parse(iso)
@@ -897,7 +908,7 @@ window.__ModuleLoader__.load({
     }
 
     function TrendChart(props) {
-      const { series, t } = props
+      const { series, t, bucketMs } = props
       const [hover, setHover] = useState(null)
       const valid = Array.isArray(series) ? series.filter(point => point.calls > 0 || point.tokens > 0) : []
       if (valid.length === 0 || series.length < 2) return h('div', { className: 'ocu-empty' }, t('noData'))
@@ -914,7 +925,12 @@ window.__ModuleLoader__.load({
       const peak = points[peakIndex]
       const line = smoothPath(points)
       const area = `${line} L 100 96 L 0 96 Z`
-      const ticks = [0, 1 / 3, 2 / 3, 1].map(fraction => clockOf(first + span * fraction))
+      const lastIndex = series.length - 1
+      const tickLabels = []
+      for (const index of [0, Math.floor(lastIndex / 3), Math.floor((lastIndex * 2) / 3), lastIndex]) {
+        const label = bucketLabel(series[index].t, bucketMs)
+        if (tickLabels[tickLabels.length - 1] !== label) tickLabels.push(label)
+      }
       const hovered = hover === null ? null : points[hover]
 
       const onMove = event => {
@@ -955,7 +971,7 @@ window.__ModuleLoader__.load({
           }, [
             h('span', { key: 'dot', className: 'ocu-peak-dot', style: { left: `${String(peak.x)}%`, top: `${String(peak.y)}%` } }),
             hovered === null ? null : h('span', { key: 'hover', className: 'ocu-chart-tip', style: { left: `${String(hovered.x)}%`, top: `${String(hovered.y)}%` } },
-              `${clockOf(hovered.point.t)} · ${compact(hovered.point.tokens)}`),
+              `${bucketLabel(hovered.point.t, bucketMs)} · ${compact(hovered.point.tokens)}`),
           ]),
           hovered === null ? h('span', {
             key: 'tag', className: 'ocu-peak-tag',
@@ -964,9 +980,9 @@ window.__ModuleLoader__.load({
               top: `${String(peak.y)}%`,
               transform: peak.y < 24 ? 'translate(-50%, 12px)' : 'translate(-50%, -135%)',
             },
-          }, t('peakAt', { time: clockOf(peak.point.t), value: compact(peak.point.tokens) })) : null,
+          }, t('peakAt', { time: bucketLabel(peak.point.t, bucketMs), value: compact(peak.point.tokens) })) : null,
         ]),
-        h('div', { key: 'axis', className: 'ocu-axis' }, ticks.map((tick, index) => h('span', { key: index }, tick))),
+        h('div', { key: 'axis', className: 'ocu-axis' }, tickLabels.map((tick, index) => h('span', { key: index }, tick))),
       ])
     }
 
@@ -1308,7 +1324,7 @@ window.__ModuleLoader__.load({
             h('span', { key: 'title', className: 'ocu-sec-title' }, t('trend')),
             h('span', { key: 'right', className: 'ocu-sec-right' }, bucket),
           ]),
-          h(TrendChart, { key: 'chart', series: insights.series, t }),
+          h(TrendChart, { key: 'chart', series: insights.series, t, bucketMs: insights.bucketMs }),
         ]),
         h('div', { key: 'rank', className: 'ocu-card' }, [
           h('div', { key: 'head', className: 'ocu-rank-tabs' }, [
