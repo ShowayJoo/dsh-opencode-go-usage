@@ -111,9 +111,8 @@ function describeStatus(status, text) {
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
 /**
- * Session logs are concatenated zstd frames. Node decodes one frame per call, so
- * every frame magic is used as a start candidate and candidates whose output is
- * not JSONL are dropped.
+ * Session logs are concatenated zstd frames. One decompress of the whole
+ * buffer is enough; per-magic retries are only for a truncated file.
  * @param {Buffer} buffer - raw log file
  */
 function decodeFrames(buffer) {
@@ -121,17 +120,29 @@ function decodeFrames(buffer) {
     // Plain JSONL (persistence without compression).
     return buffer.toString('utf8')
   }
+  // Current Node expands a whole concatenated zstd stream in one call.
+  // Walking every frame magic and decoding from there re-expands the tail
+  // once per frame. Session logs have tens of thousands of those markers,
+  // and this runs on the host thread, so chat sends never get a turn.
+  try {
+    const text = zstdDecompressSync(buffer).toString('utf8')
+    if (text.startsWith('{')) return text
+  } catch {
+    // Truncated or mixed file; try each frame on its own below.
+  }
   const parts = []
   let offset = buffer.indexOf(ZSTD_MAGIC, 0)
   while (offset !== -1) {
+    const next = buffer.indexOf(ZSTD_MAGIC, offset + 4)
+    const end = next === -1 ? buffer.length : next
     try {
-      const out = zstdDecompressSync(buffer.subarray(offset))
+      const out = zstdDecompressSync(buffer.subarray(offset, end))
       const text = out.toString('utf8')
       if (text.startsWith('{')) parts.push(text)
     } catch {
       // A magic inside compressed bytes, or a partially written trailing frame.
     }
-    offset = buffer.indexOf(ZSTD_MAGIC, offset + 4)
+    offset = next
   }
   return parts.join('')
 }
