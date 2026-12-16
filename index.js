@@ -25,7 +25,8 @@ const DEFAULT_ENDPOINTS = [
   'https://opencode.ai/zen/go/v1/usage',
 ]
 const WINDOW_SHARE = { rolling: 0.2, weekly: 0.5, monthly: 1 }
-const USER_AGENT = 'dsh-opencode-go-usage/0.2 (+deepseek-harness)'
+const PLAN_NAMES = { go: 'Go', 'go-plus': 'Go Plus', 'go-teams': 'Go Teams' }
+const USER_AGENT = 'dsh-opencode-go-usage/0.5 (+deepseek-harness)'
 
 export const name = 'opencode-go-usage'
 
@@ -36,6 +37,18 @@ function positiveNumber(value, fallback, min, max) {
   const n = typeof value === 'number' ? value : Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, n))
+}
+
+/** An explicitly configured number, or null when the config omits it. */
+function optionalNumber(value, min, max) {
+  if (value === undefined || value === null || value === '') return null
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.min(max, Math.max(min, n))
+}
+
+function readPlan(value) {
+  return Object.prototype.hasOwnProperty.call(PLAN_NAMES, value) ? value : 'go'
 }
 
 function readConfig(raw) {
@@ -49,7 +62,12 @@ function readConfig(raw) {
     apiKeyEnv: typeof config.apiKeyEnv === 'string' && config.apiKeyEnv.trim() !== ''
       ? config.apiKeyEnv.trim()
       : 'OPENCODE_GO_API_KEY',
-    monthlyAllowanceUsd: positiveNumber(config.monthlyAllowanceUsd, 60, 1, 100000),
+    // Null means: read the model's monthly limit from the official catalog.
+    monthlyAllowanceUsd: optionalNumber(config.monthlyAllowanceUsd, 1, 100000),
+    plan: readPlan(config.plan),
+    allowanceModel: typeof config.allowanceModel === 'string' && config.allowanceModel.trim() !== ''
+      ? config.allowanceModel.trim()
+      : '',
     refreshSeconds: positiveNumber(config.refreshSeconds, 60, 15, 3600),
     minIntervalMs: positiveNumber(config.minIntervalSeconds, 20, 5, 3600) * 1000,
     timeoutMs: positiveNumber(config.timeoutSeconds, 10, 2, 120) * 1000,
@@ -85,13 +103,13 @@ function readMeters(body) {
 
 function meterOut(meter, windowName, allowanceUsd) {
   const percent = percentOf(meter.percent)
-  const limitUsd = allowanceUsd * (WINDOW_SHARE[windowName] ?? 1)
+  const limitUsd = allowanceUsd === null ? null : allowanceUsd * (WINDOW_SHARE[windowName] ?? 1)
   return {
     status: meter.status === 'rate-limited' ? 'rate-limited' : 'ok',
     percent,
     resetsAt: typeof meter.resetsAt === 'string' ? meter.resetsAt : null,
-    limitUsd: usdOf(limitUsd),
-    usedUsd: usdOf((limitUsd * percent) / 100),
+    limitUsd: limitUsd === null ? null : usdOf(limitUsd),
+    usedUsd: limitUsd === null ? null : usdOf((limitUsd * percent) / 100),
   }
 }
 
@@ -102,6 +120,112 @@ function describeStatus(status, text) {
   if (status === 404) return { code: 'not-found', message: 'The usage endpoint was not found (404).' }
   if (status === 429) return { code: 'upstream-429', message: 'The usage endpoint is rate limiting requests (429).' }
   return { code: `http-${String(status)}`, message: `The usage endpoint answered HTTP ${String(status)}${excerpt === '' ? '' : `: ${excerpt}`}` }
+}
+
+// ---------------------------------------------------------------------------
+// Pricing
+// ---------------------------------------------------------------------------
+
+function finiteNumber(value) {
+  if (value === undefined || value === null || value === '') return null
+  const n = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+/** Cache-write prices may be a number or a TTL table (30m, 12h, ...). */
+function cacheWritePrice(value) {
+  const direct = finiteNumber(value)
+  if (direct !== null) return direct
+  if (value === null || typeof value !== 'object') return null
+  const prices = Object.values(value).map(finiteNumber).filter(n => n !== null)
+  return prices.length === 0 ? null : Math.min(...prices)
+}
+
+const UTC_DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+
+function clockHours(value) {
+  if (typeof value !== 'string') return null
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim())
+  if (match === null) return null
+  return Number(match[1]) + Number(match[2]) / 60
+}
+
+function matchesRange(value, spec, parse) {
+  const check = (key, test) => {
+    if (spec[key] === undefined) return true
+    const n = parse(spec[key])
+    return n !== null && n !== undefined && Number.isFinite(n) && test(n)
+  }
+  return check('gte', n => value >= n)
+    && check('gt', n => value > n)
+    && check('lte', n => value <= n)
+    && check('lt', n => value < n)
+}
+
+/**
+ * The catalog uses `when` blocks for peak-hour multipliers and context-sized
+ * price overrides: utc_days / utc_hours / context plus any / all combinators.
+ */
+function matchesWhen(when, call, contextTokens) {
+  if (when === null || typeof when !== 'object') return false
+  const known = ['any', 'all', 'utc_days', 'utc_hours', 'context']
+  if (Object.keys(when).some(key => !known.includes(key))) return false
+  if (Array.isArray(when.any) && !when.any.some(item => matchesWhen(item, call, contextTokens))) return false
+  if (Array.isArray(when.all) && !when.all.every(item => matchesWhen(item, call, contextTokens))) return false
+  const date = new Date(call.t)
+  if (when.utc_days !== null && typeof when.utc_days === 'object') {
+    const day = UTC_DAYS[date.getUTCDay()]
+    const allowed = Array.isArray(when.utc_days.in) ? when.utc_days.in.map(item => String(item).toLowerCase()) : null
+    const denied = Array.isArray(when.utc_days.nin) ? when.utc_days.nin.map(item => String(item).toLowerCase()) : null
+    if (allowed !== null && !allowed.includes(day)) return false
+    if (denied !== null && denied.includes(day)) return false
+  }
+  if (when.utc_hours !== null && typeof when.utc_hours === 'object') {
+    const hours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600
+    if (!matchesRange(hours, when.utc_hours, clockHours)) return false
+  }
+  if (when.context !== null && typeof when.context === 'object') {
+    if (!matchesRange(contextTokens, when.context, finiteNumber)) return false
+  }
+  return true
+}
+
+/** Resolve list prices at a call's time and context size. */
+function textPriceAt(text, call, contextTokens) {
+  if (text === null || typeof text !== 'object') return null
+  const input = text.input !== null && typeof text.input === 'object' ? text.input : {}
+  const output = text.output !== null && typeof text.output === 'object' ? text.output : {}
+  let inputPrice = finiteNumber(input.price)
+  let cacheRead = finiteNumber(input.cache?.read)
+  let cacheWrite = cacheWritePrice(input.cache?.write)
+  let outputPrice = finiteNumber(output.price)
+  let multiplier = 1
+  for (const override of Array.isArray(input.overrides) ? input.overrides : []) {
+    if (override === null || typeof override !== 'object' || !matchesWhen(override.when, call, contextTokens)) continue
+    const nextPrice = finiteNumber(override.price)
+    if (nextPrice !== null) inputPrice = nextPrice
+    const nextRead = finiteNumber(override.cache?.read)
+    if (nextRead !== null) cacheRead = nextRead
+    const nextWrite = cacheWritePrice(override.cache?.write)
+    if (nextWrite !== null) cacheWrite = nextWrite
+  }
+  for (const override of Array.isArray(output.overrides) ? output.overrides : []) {
+    if (override === null || typeof override !== 'object' || !matchesWhen(override.when, call, contextTokens)) continue
+    const nextPrice = finiteNumber(override.price)
+    if (nextPrice !== null) outputPrice = nextPrice
+  }
+  for (const item of Array.isArray(text.multipliers) ? text.multipliers : []) {
+    if (item === null || typeof item !== 'object' || !matchesWhen(item.when, call, contextTokens)) continue
+    const factor = finiteNumber(item.factor)
+    if (factor !== null && factor > 0) multiplier *= factor
+  }
+  if (inputPrice === null || outputPrice === null) return null
+  return {
+    input: inputPrice * multiplier,
+    cacheRead: (cacheRead ?? inputPrice) * multiplier,
+    cacheWrite: (cacheWrite ?? inputPrice) * multiplier,
+    output: outputPrice * multiplier,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +303,7 @@ function parseSession(text, path) {
     events: 0,
     calls: [],
     context: null,
+    goModel: null,
   }
   const stepStarts = new Map()
   let latestSystem = ''
@@ -281,6 +406,8 @@ function parseSession(text, path) {
   }
 
   session.calls.sort((a, b) => a.t - b.t)
+  const lastGoCall = session.calls.slice().reverse().find(call => call.provider === 'opencode-go')
+  session.goModel = lastGoCall?.model ?? null
   const lastCall = session.calls[session.calls.length - 1]
   if (lastCall !== undefined) {
     session.model = lastCall.model
@@ -315,6 +442,7 @@ function createStore(ctx, cfg) {
 
   let pricing = null
   let pricingAt = 0
+  let activeModel = null
 
   const sessionCache = new Map()
 
@@ -361,7 +489,7 @@ function createStore(ctx, cfg) {
     }
   }
 
-  /** The Go model catalog: official list prices and the context window. */
+  /** The Go model catalog: prices, context windows, and per-plan monthly limits. */
   async function loadPricing(key) {
     if (pricing !== null && Date.now() - pricingAt < cfg.pricingTtlMs) return pricing
     const usageEndpoints = cfg.endpoint === '' ? DEFAULT_ENDPOINTS : [cfg.endpoint]
@@ -371,40 +499,60 @@ function createStore(ctx, cfg) {
       if (result.error !== undefined) continue
       const list = Array.isArray(result.body?.data) ? result.body.data : Array.isArray(result.body) ? result.body : []
       const table = {}
+      const limits = {}
       let contextWindow = null
       for (const entry of list) {
         if (entry === null || typeof entry !== 'object' || typeof entry.id !== 'string') continue
-        const cost = entry.cost?.text ?? {}
-        const inputPrice = Number(cost.input?.price ?? NaN)
-        const cacheRead = Number(cost.input?.cache?.read ?? NaN)
-        const cacheWrite = Number(cost.input?.cache?.write ?? NaN)
-        const outputPrice = Number(cost.output?.price ?? NaN)
+        const context = finiteNumber(entry.limit?.context)
+        if (context !== null && context > 0) contextWindow = Math.max(contextWindow ?? 0, context)
+        const monthly = entry.go?.monthly_usage
         table[entry.id] = {
-          input: Number.isFinite(inputPrice) ? inputPrice : null,
-          cacheRead: Number.isFinite(cacheRead) ? cacheRead : null,
-          cacheWrite: Number.isFinite(cacheWrite) ? cacheWrite : null,
-          output: Number.isFinite(outputPrice) ? outputPrice : null,
+          textCost: entry.cost?.text ?? null,
+          context: context !== null && context > 0 ? context : null,
         }
-        const limit = Number(entry.limit?.context ?? NaN)
-        if (Number.isFinite(limit)) contextWindow = Math.max(contextWindow ?? 0, limit)
+        limits[entry.id] = monthly !== null && typeof monthly === 'object' ? monthly : null
       }
-      pricing = { table, contextWindow, fetchedAt: Date.now() }
+      pricing = { table, limits, contextWindow, fetchedAt: Date.now() }
       pricingAt = Date.now()
       return pricing
     }
-    pricing = pricing ?? { table: {}, contextWindow: null, fetchedAt: null }
+    pricing = pricing ?? { table: {}, limits: {}, contextWindow: null, fetchedAt: null }
     pricingAt = Date.now()
     return pricing
   }
 
   function costOf(call, table) {
-    const price = table[call.model]
-    if (price === undefined) return null
-    const input = (call.input / 1e6) * (price.input ?? 0)
-    const cached = (call.cached / 1e6) * (price.cacheRead ?? price.input ?? 0)
-    const cacheWrite = (call.cacheWrite / 1e6) * (price.cacheWrite ?? 0)
-    const output = (call.output / 1e6) * (price.output ?? 0)
+    const entry = table[call.model]
+    if (entry === undefined || entry.textCost === null) return null
+    const price = textPriceAt(entry.textCost, call, call.input + call.cached)
+    if (price === null) return null
+    const input = (call.input / 1e6) * price.input
+    const cached = (call.cached / 1e6) * price.cacheRead
+    const cacheWrite = (call.cacheWrite / 1e6) * price.cacheWrite
+    const output = (call.output / 1e6) * price.output
     return usdOf(input + cached + cacheWrite + output)
+  }
+
+  /**
+   * The official meter only returns percentages. Dollars are an equivalent:
+   * the current model's monthly limit for the configured plan (from the model
+   * catalog), unless the user forced a custom amount in the config.
+   */
+  function resolveAllowance(model) {
+    const modelId = cfg.allowanceModel !== ''
+      ? cfg.allowanceModel
+      : typeof model === 'string' && model !== '' ? model : null
+    const plan = cfg.plan
+    const planName = PLAN_NAMES[plan] ?? 'Go'
+    if (cfg.monthlyAllowanceUsd !== null) {
+      return { usd: cfg.monthlyAllowanceUsd, source: 'config', plan, planName, model: modelId }
+    }
+    const limits = modelId !== null ? pricing?.limits?.[modelId] : null
+    const usd = limits !== null && typeof limits === 'object' ? finiteNumber(limits[plan]) : null
+    if (usd !== null && usd > 0) {
+      return { usd, source: 'catalog', plan, planName, model: modelId }
+    }
+    return { usd: null, source: 'unknown', plan, planName, model: modelId }
   }
 
   function pushQuotaHistory(meters) {
@@ -606,9 +754,12 @@ function createStore(ctx, cfg) {
     // Prefer the window the session log recorded for the request (the number the
     // Harness' own context card uses); the model catalog is only a fallback.
     const declaredWindow = currentSession?.context?.contextWindowEvent
+    const modelWindow = typeof currentSession?.model === 'string' && currentSession.model !== ''
+      ? table[currentSession.model]?.context ?? null
+      : null
     const contextWindow = typeof declaredWindow === 'number' && declaredWindow > 0
       ? declaredWindow
-      : priced?.contextWindow ?? 1000000
+      : modelWindow ?? priced?.contextWindow ?? 1000000
 
     const bucket = range === 'today' || range === '24h' ? 3600000 : 86400000
     const bucketStart = ms => {
@@ -654,6 +805,7 @@ function createStore(ctx, cfg) {
         cwd: currentSession.cwd,
         preset: currentSession.preset,
         model: currentSession.model ?? null,
+        goModel: currentSession.goModel ?? null,
         provider: currentSession.provider ?? null,
         calls: currentCalls.length,
         cost: usdOf(currentCost),
@@ -690,23 +842,36 @@ function createStore(ctx, cfg) {
   }
 
   /** Quota block shared with the older /usage route. */
-  function quotaSnapshot() {
+  function quotaSnapshot(allowance) {
+    const resolved = allowance ?? {
+      usd: null,
+      source: 'unknown',
+      plan: cfg.plan,
+      planName: PLAN_NAMES[cfg.plan] ?? 'Go',
+      model: null,
+    }
     const meters = quota === null ? null : {
-      rolling: meterOut(quota.meters.rolling, 'rolling', cfg.monthlyAllowanceUsd),
-      weekly: meterOut(quota.meters.weekly, 'weekly', cfg.monthlyAllowanceUsd),
-      monthly: meterOut(quota.meters.monthly, 'monthly', cfg.monthlyAllowanceUsd),
+      rolling: meterOut(quota.meters.rolling, 'rolling', resolved.usd),
+      weekly: meterOut(quota.meters.weekly, 'weekly', resolved.usd),
+      monthly: meterOut(quota.meters.monthly, 'monthly', resolved.usd),
     }
     return {
       ok: meters !== null,
       stale: quotaError !== null || (quotaAt !== 0 && Date.now() - quotaAt > cfg.refreshSeconds * 3000),
       fetchedAt: quotaAt === 0 ? null : new Date(quotaAt).toISOString(),
-      monthlyAllowanceUsd: cfg.monthlyAllowanceUsd,
+      monthlyAllowanceUsd: resolved.usd,
+      allowance: resolved,
       refreshSeconds: cfg.refreshSeconds,
       meters,
       history: quotaHistory.slice(-120),
       upstream: quota === null ? null : { endpoint: quota.endpoint, httpStatus: quota.httpStatus },
       error: quotaError,
-      pricing: pricing === null ? null : { fetchedAt: pricing.fetchedAt, models: Object.keys(pricing.table).length, contextWindow: pricing.contextWindow },
+      pricing: pricing === null ? null : {
+        fetchedAt: pricing.fetchedAt,
+        models: Object.keys(pricing.table).length,
+        limits: Object.values(pricing.limits).filter(item => item !== null).length,
+        contextWindow: pricing.contextWindow,
+      },
     }
   }
 
@@ -732,8 +897,11 @@ function createStore(ctx, cfg) {
   return {
     async insights(range, sessionId, force, includeCalls) {
       await refreshQuota(force)
-      const quotaData = quotaSnapshot()
       const insights = buildInsights(range, sessionId)
+      if (typeof insights.current?.goModel === 'string' && insights.current.goModel !== '') {
+        activeModel = insights.current.goModel
+      }
+      const quotaData = quotaSnapshot(resolveAllowance(insights.current?.goModel ?? activeModel))
       if (!includeCalls) insights.calls = []
       return {
         ok: true,
@@ -752,7 +920,7 @@ function createStore(ctx, cfg) {
     },
     async usage(force) {
       await refreshQuota(force)
-      return quotaSnapshot()
+      return quotaSnapshot(resolveAllowance(activeModel))
     },
   }
 }

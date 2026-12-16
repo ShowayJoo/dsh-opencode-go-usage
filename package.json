@@ -1,6 +1,6 @@
 {
   "name": "@local/opencode-go-usage",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "description": "OpenCode Go usage monitor for the DeepSeek Harness: a session-header capsule and a floating window with quota, token usage, calls, and cost estimates.",
   "license": "MIT",

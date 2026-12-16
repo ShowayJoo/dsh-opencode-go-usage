@@ -27,7 +27,11 @@ Authorization: Bearer <opencode-go api key>
 -> { "usage": { "rolling": {...}, "weekly": {...}, "monthly": {...} } }
 ```
 
-官方路径 404 时回退到 `https://opencode.ai/zen/go/v1/usage`。Go 的三个窗口分别是月额度的 20% / 50% / 100%，金额由月额度换算（Go 默认 $60）。
+官方路径 404 时回退到 `https://opencode.ai/zen/go/v1/usage`。Go 的三个窗口分别是月额度的 20% / 50% / 100%。
+
+usage 接口只给百分比，不给美元上限。美元数从模型目录 `GET https://opencode.ai/inference/go/v1/models` 读取当前会话模型的 `go.monthly_usage.<plan>` 再换算。Go 的月额度按模型和套餐不同（例如 DeepSeek V4.1 Flash：Go $100、Go Plus $200、Go Teams $105），所以不再写死一个全局金额。套餐在配置里用 `plan` 指定，默认 `go`。
+
+百分比是官方口径，始终准确；美元数是「按当前模型与套餐折算的等效值」。如果这个月混用过多个模型，各模型的美元用量不能直接相加，此时以百分比为准。
 
 ### Token 与费用
 
@@ -35,7 +39,7 @@ Host 扫描 `$DSH_HOME/sessions` 下的会话日志（zstd 分帧），把每条
 
 - 输出速度 = 输出 token ÷ 生成时长（首个内容块到消息结束）
 - 首字延迟 = 步骤开始到首个内容块
-- 费用 = 输入 / 缓存读 / 缓存写 / 输出 token × 官方单价（来自 `/v1/models` 的 `cost.text`，每百万 token）
+- 费用 = 输入 / 缓存读 / 缓存写 / 输出 token × 官方单价（来自模型目录的 `cost.text`，每百万 token），并应用目录里的时段倍率（`multipliers`）和上下文分级价（`overrides`）
 - 费用是等效估算，不是账单：Go 是订阅制，额度按订阅计。
 
 日志按文件大小与修改时间缓存，未变化的文件不重复解析。
@@ -60,7 +64,9 @@ Host 扫描 `$DSH_HOME/sessions` 下的会话日志（zstd 分帧），把每条
 - id: opencode-usage
   config:
     apiKeyEnv: OPENCODE_GO_API_KEY   # 凭据缝里的键名
-    monthlyAllowanceUsd: 60          # 月额度；Go=60
+    plan: go                         # go | go-plus | go-teams
+    allowanceModel: ''               # 默认取当前会话的模型；也可强制指定模型 id
+    monthlyAllowanceUsd: null        # 可选：手动覆盖月额度；默认按当前模型+plan 自动读取
     refreshSeconds: 60               # 界面轮询间隔（15–3600）
     minIntervalSeconds: 20           # 上游最小请求间隔
     timeoutSeconds: 10
@@ -78,6 +84,8 @@ API key 只出现在 Host 进程内，从不下发到浏览器；路由只返回
 ## 已知限制
 
 - 只支持 `opencode-go` 单账号；其它订阅商的额度适配器未实现。
+- 美元额度是等效值：官方接口只返回百分比；混用多个模型时不能用单一美元数表示已用额度。
+- 模型目录的缓存写入价若按 TTL 分档，会话日志没有 TTL，费用估算取最低档。
 - 上下文窗口里的「系统提示词 / 工具定义 / 会话消息」按字符数估算（4 字符 ≈ 1 token），与 provider 计费口径不同。
 - 子代理的调用会计入会话统计，但顶部的速度/延迟取该会话最后一条消息。
 - 额度端点与模型目录属于订阅商侧接口，字段随上游变化；归一化集中在 `index.js` 的 `readMeters` / `meterOut` 与 `loadPricing`。

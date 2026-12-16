@@ -37,8 +37,10 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         title: 'OpenCode Go',
-        plan: 'Go · 月额度 {usd}',
+        plan: '{plan} · 月额度 {usd}',
+        planPlain: '{plan}',
         capsule: 'OpenCode Go 额度',
+        close: '关闭',
         live: '监控中',
         stale: '数据过期',
         failed: '读取失败',
@@ -72,6 +74,7 @@ window.__ModuleLoader__.load({
         cacheHit: '缓存命中率',
         quota: '可用额度',
         quotaHint: '订阅额度按窗口计，百分比为已用量',
+        quotaEquivalent: '百分比来自官方接口，始终以它为准。美元金额是按当前模型和套餐的官方月额度折算的等效值，混用模型时不能直接换算。',
         used: '已用 {p}%',
         resets: '{time}后重置',
         remaining: '剩余 {p}%',
@@ -145,8 +148,10 @@ window.__ModuleLoader__.load({
       },
       en: {
         title: 'OpenCode Go',
-        plan: 'Go · {usd}/mo',
+        plan: '{plan} · {usd}/mo',
+        planPlain: '{plan}',
         capsule: 'OpenCode Go quota',
+        close: 'Close',
         live: 'Monitoring',
         stale: 'Stale',
         failed: 'Read failed',
@@ -180,6 +185,7 @@ window.__ModuleLoader__.load({
         cacheHit: 'Cache hit rate',
         quota: 'Allowance',
         quotaHint: 'The subscription is metered per window; percentages are used',
+        quotaEquivalent: 'Percentages come from the official endpoint and are authoritative. Dollar figures are equivalents based on the current model and plan, and do not convert exactly when you mix models.',
         used: '{p}% used',
         resets: 'Resets in {time}',
         remaining: '{p}% left',
@@ -1155,6 +1161,13 @@ window.__ModuleLoader__.load({
       const meters = quota.meters
       const context = current?.context ?? null
       const last = current?.last ?? null
+      const allowance = quota.allowance ?? null
+      const allowanceUsd = typeof allowance?.usd === 'number' ? allowance.usd : quota.monthlyAllowanceUsd
+      const hasUsd = prefs.showUsd && typeof allowanceUsd === 'number' && Number.isFinite(allowanceUsd)
+      const planName = allowance?.planName ?? 'Go'
+      const usdTitle = typeof allowance?.model === 'string' && allowance.model !== ''
+        ? `${t('quotaEquivalent')} (${allowance.model})`
+        : t('quotaEquivalent')
       const windowTokens = context === null ? 0 : (context.contextWindowEvent ?? context.window ?? 0)
       const contextPercent = windowTokens > 0 ? (context.prompt / windowTokens) * 100 : 0
       const cacheHit = context === null || context.prompt === 0 ? null : (context.cached / context.prompt) * 100
@@ -1241,7 +1254,12 @@ window.__ModuleLoader__.load({
             h(Icon, { key: 'i', name: 'gauge' }),
             h('span', { key: 'title', className: 'ocu-sec-title' }, t('quota')),
             h('span', { key: 'help', style: { display: 'inline-flex', color: T.caption }, title: t('quotaHint') }, h(Icon, { name: 'help', size: 11 })),
-            h('span', { key: 'right', className: 'ocu-sec-right' }, t('plan', { usd: `$${String(Math.round(quota.monthlyAllowanceUsd))}` })),
+            h('span', {
+              key: 'right', className: 'ocu-sec-right',
+              title: hasUsd ? usdTitle : undefined,
+            }, hasUsd
+              ? t('plan', { plan: planName, usd: `$${String(Math.round(allowanceUsd))}` })
+              : t('planPlain', { plan: planName })),
           ]),
           ...WINDOWS.map(windowDef => {
             const meter = meters === null ? null : meters[windowDef.id]
@@ -1249,11 +1267,16 @@ window.__ModuleLoader__.load({
             const percent = num(meter.percent)
             const tone = toneOf(percent, meter.status, prefs)
             const remaining = untilReset(meter.resetsAt, now)
+            const showAmounts = hasUsd
+              && typeof meter.usedUsd === 'number' && Number.isFinite(meter.usedUsd)
+              && typeof meter.limitUsd === 'number' && Number.isFinite(meter.limitUsd)
             return h('div', { key: windowDef.id, className: 'ocu-q-row' }, [
               h('div', { key: 'line', className: 'ocu-q-line' }, [
                 h('span', { key: 'name', className: 'ocu-q-name' }, [
                   t(windowDef.labelKey),
-                  h('em', { key: 'em' }, `${usd(meter.usedUsd)} (${usd(meter.limitUsd)})`),
+                  showAmounts
+                    ? h('em', { key: 'em', title: usdTitle }, `≈ ${usd(meter.usedUsd)} / ${usd(meter.limitUsd)}`)
+                    : null,
                   meter.status === 'rate-limited' ? h('span', { key: 'f', className: 'ocu-q-flag' }, t('rateLimited')) : null,
                 ]),
                 h('span', { key: 'meta', className: 'ocu-q-meta' }, [

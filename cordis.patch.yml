@@ -5,5 +5,7 @@
       name: '@local/opencode-go-usage'
       config:
         apiKeyEnv: OPENCODE_GO_API_KEY
-        monthlyAllowanceUsd: 60
+        # Monthly limits are read from the official model catalog for this plan
+        # and the current session's model. Set monthlyAllowanceUsd to override.
+        plan: go
         refreshSeconds: 60

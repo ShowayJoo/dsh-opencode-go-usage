@@ -15,8 +15,11 @@ DeepSeek Harness 的检测OpenCode Go用量的插件：
 | 数据            | 来源                                                              |
 | ------------- | --------------------------------------------------------------- |
 | 5h / 周限 / 月额度 | `https://opencode.ai/inference/go/v1/usage`                     |
-| 单价与上下文上限      | `https://opencode.ai/v1/models` 的 `cost.text` 与 `limit.context` |
+| 月额度（美元）     | `https://opencode.ai/inference/go/v1/models` 的 `go.monthly_usage.<plan>`（按当前会话模型） |
+| 单价与上下文上限      | `https://opencode.ai/inference/go/v1/models` 的 `cost.text` 与 `limit.context` |
 | token、速度、首字延迟 | `$DSH_HOME/sessions` 下的会话日志                                     |
+
+官方 usage 接口只返回三个窗口的已用百分比，不返回美元上限。插件按当前会话所用模型，从模型目录读取对应套餐的 `go.monthly_usage`，把百分比换算成美元等效值（5h / 周 / 月分别为月额度的 20% / 50% / 100%）。Go 的月额度因模型和套餐而异，例如 DeepSeek V4.1 Flash 在 Go 套餐是 $100；混用多个模型时以官方百分比为准，美元数不能直接换算。
 
 ## 安装
 
@@ -34,11 +37,12 @@ DeepSeek Harness 的检测OpenCode Go用量的插件：
 - id: opencode-usage
   config:
     apiKeyEnv: OPENCODE_GO_API_KEY
-    monthlyAllowanceUsd: 60      # Go = 60
+    plan: go                    # go | go-plus | go-teams
     refreshSeconds: 60
     minIntervalSeconds: 20
     timeoutSeconds: 10
     maxCalls: 400
+    # monthlyAllowanceUsd: 100  # 可选：手动覆盖月额度；默认从模型目录自动读取
 ```
 
 ## 目录
